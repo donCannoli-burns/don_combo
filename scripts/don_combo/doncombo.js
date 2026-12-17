@@ -4981,6 +4981,122 @@ var Session = /*#__PURE__*/function () {
   }]);
 }();
 
+// Pure guards for the Beach Comb choice/action boundary.
+// Tested offline; no KoL I/O or model inference lives in this module.
+// Libram classifies _beachMinutes as a string property. Parse it strictly
+// before any strict numeric comparison; malformed values must fail closed.
+function parseBeachMinuteProperty(raw) {
+  if (!/^[1-9]\d{0,4}$/.test(raw)) return Number.NaN;
+  var minute = Number(raw);
+  return minute <= 10000 ? minute : Number.NaN;
+}
+function beachChoiceReady(handlingChoice, beachCombing, currentMinute, expectedMinute, activeChoice) {
+  return handlingChoice && activeChoice === 1388 && beachCombing && Number.isInteger(expectedMinute) && expectedMinute >= 1 && expectedMinute <= 10000 && currentMinute === expectedMinute;
+}
+// KoLmafia BeachManager.parseCombUsage updates a non-combed tile to 'c'
+// only on a successful COMB server response. Already-combed tiles cannot
+// flip again, so a single verifiable resource debit is also required.
+// Native command output alone is not a receipt. Castles additionally need
+// an exact one-action resource debit before stale-layout evidence is accepted.
+function verifyBeachCombTransition(e) {
+  var failed = reason => ({
+    verified: false,
+    reason,
+    spend: null,
+    tileFlipped: false
+  });
+  if (!Number.isInteger(e.row) || e.row < 1 || e.row > 10 || !Number.isInteger(e.column) || e.column < 0 || e.column > 9 || !Number.isInteger(e.expectedMinute) || e.expectedMinute < 1 || e.expectedMinute > 10000 || e.beforeMinute !== e.expectedMinute || e.afterMinute !== e.expectedMinute) return failed("coordinate-or-minute-mismatch");
+  if (!Number.isInteger(e.freeBefore) || !Number.isInteger(e.freeAfter) || e.freeBefore < 0 || e.freeAfter < 0 || e.freeBefore > 11 || e.freeAfter > 11 || !Number.isInteger(e.adventuresBefore) || !Number.isInteger(e.adventuresAfter) || e.adventuresBefore < 0 || e.adventuresAfter < 0) return failed("invalid-resource-counters");
+  var freeSpent = e.freeAfter === e.freeBefore + 1 && e.adventuresAfter === e.adventuresBefore;
+  var paidSpent = e.freeAfter === e.freeBefore && e.adventuresAfter === e.adventuresBefore - 1;
+  if (e.freeOnly ? !freeSpent : !freeSpent && !paidSpent) return failed("no-exactly-one-verified-spend");
+  var tileAt = layout => {
+    var _iterator = _createForOfIteratorHelper(layout.split(",")),
+      _step;
+    try {
+      for (_iterator.s(); !(_step = _iterator.n()).done;) {
+        var part = _step.value;
+        var match = /^(\d+):([A-Za-z?]{10})$/.exec(part);
+        if (match && Number(match[1]) === e.row) return match[2].charAt(e.column);
+      }
+    } catch (err) {
+      _iterator.e(err);
+    } finally {
+      _iterator.f();
+    }
+    return null;
+  };
+  var before = tileAt(e.beforeLayout);
+  var after = tileAt(e.afterLayout);
+  // A castle demolition can return native loot without KoLmafia flipping
+  // its cached 'C' to 'c'. This special case requires the exact spend checked
+  // above AND native response evidence from this single attempted command.
+  // A "Combing square" request-registration line is not sufficient.
+  var nativeOutput = e.nativeOutput || "";
+  var castleResult = /You carefully demolish the sand castle/i.test(nativeOutput) || /You acquire (?:an item:|grain of sand)/i.test(nativeOutput);
+  if (before === "C" && after === "C" && castleResult) {
+    return {
+      verified: true,
+      reason: "single-spend-castle-native-result-with-stale-layout",
+      spend: freeSpent ? "free" : "paid",
+      tileFlipped: false
+    };
+  }
+  if (before === null || after !== "c") return failed("no-target-tile-confirmation");
+  return {
+    verified: true,
+    reason: before === "c" ? "single-spend-already-combed" : "single-spend-tile-flipped",
+    spend: freeSpent ? "free" : "paid",
+    tileFlipped: before !== "c"
+  };
+}
+
+// An ambiguous old action is never counted as verified or replayed. Persist
+// its abandonment and exclude its entire minute (fallbacks can select a
+// different tile at the same minute) for the rest of the current game day.
+var BEACH_RECOVERY_PREF = "don_combo_recovered_actions";
+var BEACH_PENDING_PREF = "don_combo_last_run_unverified_action";
+function parsePendingBeachCoords(coords) {
+  var match = /^([1-9]\d{0,4}),([1-9]|10),([0-9])$/.exec(coords);
+  if (!match || Number(match[1]) > 10000) throw new Error("Malformed pending Beach Comb coordinates.");
+  return Number(match[1]);
+}
+function recoveryRecords(raw) {
+  if (!raw) return [];
+  var records = JSON.parse(raw);
+  if (!Array.isArray(records)) throw new Error("Invalid Beach Comb recovery ledger.");
+  var _iterator2 = _createForOfIteratorHelper(records),
+    _step2;
+  try {
+    for (_iterator2.s(); !(_step2 = _iterator2.n()).done;) {
+      var record = _step2.value;
+      if (!record || !Number.isSafeInteger(record.player) || record.player <= 0 || !Number.isSafeInteger(record.gameday) || record.gameday < 0 || typeof record.coords !== "string" || record.disposition !== "unverified-abandoned" || typeof record.recoveredAt !== "string" || !Number.isFinite(Date.parse(record.recoveredAt)) || !Number.isInteger(record.freeUsed) || record.freeUsed < 0 || record.freeUsed > 11 || !Number.isInteger(record.adventures) || record.adventures < 0) throw new Error("Invalid Beach Comb recovery ledger entry.");
+      parsePendingBeachCoords(record.coords);
+    }
+  } catch (err) {
+    _iterator2.e(err);
+  } finally {
+    _iterator2.f();
+  }
+  return records;
+}
+function quarantinedBeachMinutes(raw, player, gameday) {
+  return new Set(recoveryRecords(raw).filter(record => record.player === player && record.gameday === gameday).map(record => parsePendingBeachCoords(record.coords)));
+}
+function planBeachRecovery(raw, coords, state) {
+  parsePendingBeachCoords(coords);
+  var records = recoveryRecords(raw);
+  // Idempotent if the process stopped after quarantine but before clearing
+  // pending. Never replace or erase the original recovery evidence.
+  if (records.some(r => r.player === state.player && r.gameday === state.gameday && r.coords === coords)) return raw;
+  var next = JSON.stringify([].concat(_toConsumableArray(records), [_objectSpread2(_objectSpread2({}, state), {}, {
+    coords,
+    disposition: "unverified-abandoned"
+  })]));
+  recoveryRecords(next);
+  return next;
+}
+
 var WATERSHEEP_EVIDENCE_CONTRACT = "don-combo-watersheep-evidence/v1";
 function fact(kind, name, state, value, source) {
   return {
@@ -6749,10 +6865,11 @@ function comboBaseline(points) {
   var day = 1 + kolmafia.gamedayToInt() % 8;
   var rowsHidden = 4 - Math.abs(4 - day);
   var last = n(kolmafia.getProperty("combo_lastTileCombed"), 0);
+  var quarantine = quarantinedBeachMinutes(kolmafia.getProperty(BEACH_RECOVERY_PREF), n(kolmafia.myId()), kolmafia.gamedayToInt());
   for (var step = 1; step <= shuffled.length; step++) {
     var index = (last + step) % shuffled.length;
     var tile = shuffled[index];
-    if (tile.row > rowsHidden && !tile.false_rare) {
+    if (tile.row > rowsHidden && !tile.false_rare && !quarantine.has(tile.minute)) {
       return {
         minute: tile.minute,
         row: tile.row,
@@ -6960,7 +7077,8 @@ function candidateFrontier(ledger, baseline, points, recoveryLedger, historicalI
   var current = n(kolmafia.getProperty("_beachMinutes"));
   var day = 1 + kolmafia.gamedayToInt() % 8;
   var rowsHidden = 4 - Math.abs(4 - day);
-  var eligible = points.filter(t => !t.false_rare && t.row > rowsHidden);
+  var quarantine = quarantinedBeachMinutes(kolmafia.getProperty(BEACH_RECOVERY_PREF), n(kolmafia.myId()), kolmafia.gamedayToInt());
+  var eligible = points.filter(t => !t.false_rare && t.row > rowsHidden && !quarantine.has(t.minute));
   var grouped = new Map();
   var _iterator6 = _createForOfIteratorHelper(eligible),
     _step6;
@@ -7710,76 +7828,6 @@ function writeRuntime(result) {
   kolmafia.setProperty("don_combo_matrix_refresh_generation", String(result.generated_at));
   kolmafia.setProperty("don_combo_matrix_refresh_events", String(((_result$ml_lab3 = result.ml_lab) === null || _result$ml_lab3 === void 0 ? void 0 : _result$ml_lab3.events_total) ?? ""));
   kolmafia.setProperty("don_combo_matrix_refresh_run_status", String(((_result$run_control = result.run_control) === null || _result$run_control === void 0 ? void 0 : _result$run_control.status) ?? ""));
-}
-
-// Pure guards for the Beach Comb choice/action boundary.
-// Tested offline; no KoL I/O or model inference lives in this module.
-// Libram classifies _beachMinutes as a string property. Parse it strictly
-// before any strict numeric comparison; malformed values must fail closed.
-function parseBeachMinuteProperty(raw) {
-  if (!/^[1-9]\d{0,4}$/.test(raw)) return Number.NaN;
-  var minute = Number(raw);
-  return minute <= 10000 ? minute : Number.NaN;
-}
-function beachChoiceReady(handlingChoice, beachCombing, currentMinute, expectedMinute, activeChoice) {
-  return handlingChoice && activeChoice === 1388 && beachCombing && Number.isInteger(expectedMinute) && expectedMinute >= 1 && expectedMinute <= 10000 && currentMinute === expectedMinute;
-}
-// KoLmafia BeachManager.parseCombUsage updates a non-combed tile to 'c'
-// only on a successful COMB server response. Already-combed tiles cannot
-// flip again, so a single verifiable resource debit is also required.
-// Native command output alone is not a receipt. Castles additionally need
-// an exact one-action resource debit before stale-layout evidence is accepted.
-function verifyBeachCombTransition(e) {
-  var failed = reason => ({
-    verified: false,
-    reason,
-    spend: null,
-    tileFlipped: false
-  });
-  if (!Number.isInteger(e.row) || e.row < 1 || e.row > 10 || !Number.isInteger(e.column) || e.column < 0 || e.column > 9 || !Number.isInteger(e.expectedMinute) || e.expectedMinute < 1 || e.expectedMinute > 10000 || e.beforeMinute !== e.expectedMinute || e.afterMinute !== e.expectedMinute) return failed("coordinate-or-minute-mismatch");
-  if (!Number.isInteger(e.freeBefore) || !Number.isInteger(e.freeAfter) || e.freeBefore < 0 || e.freeAfter < 0 || e.freeBefore > 11 || e.freeAfter > 11 || !Number.isInteger(e.adventuresBefore) || !Number.isInteger(e.adventuresAfter) || e.adventuresBefore < 0 || e.adventuresAfter < 0) return failed("invalid-resource-counters");
-  var freeSpent = e.freeAfter === e.freeBefore + 1 && e.adventuresAfter === e.adventuresBefore;
-  var paidSpent = e.freeAfter === e.freeBefore && e.adventuresAfter === e.adventuresBefore - 1;
-  if (e.freeOnly ? !freeSpent : !freeSpent && !paidSpent) return failed("no-exactly-one-verified-spend");
-  var tileAt = layout => {
-    var _iterator = _createForOfIteratorHelper(layout.split(",")),
-      _step;
-    try {
-      for (_iterator.s(); !(_step = _iterator.n()).done;) {
-        var part = _step.value;
-        var match = /^(\d+):([A-Za-z?]{10})$/.exec(part);
-        if (match && Number(match[1]) === e.row) return match[2].charAt(e.column);
-      }
-    } catch (err) {
-      _iterator.e(err);
-    } finally {
-      _iterator.f();
-    }
-    return null;
-  };
-  var before = tileAt(e.beforeLayout);
-  var after = tileAt(e.afterLayout);
-  // A castle demolition can return native loot without KoLmafia flipping
-  // its cached 'C' to 'c'. This special case requires the exact spend checked
-  // above AND native response evidence from this single attempted command.
-  // A "Combing square" request-registration line is not sufficient.
-  var nativeOutput = e.nativeOutput || "";
-  var castleResult = /You carefully demolish the sand castle/i.test(nativeOutput) || /You acquire (?:an item:|grain of sand)/i.test(nativeOutput);
-  if (before === "C" && after === "C" && castleResult) {
-    return {
-      verified: true,
-      reason: "single-spend-castle-native-result-with-stale-layout",
-      spend: freeSpent ? "free" : "paid",
-      tileFlipped: false
-    };
-  }
-  if (before === null || after !== "c") return failed("no-target-tile-confirmation");
-  return {
-    verified: true,
-    reason: before === "c" ? "single-spend-already-combed" : "single-spend-tile-flipped",
-    spend: freeSpent ? "free" : "paid",
-    tileFlipped: before !== "c"
-  };
 }
 
 // Deliberately independent of the exploratory pool classifier: expanding
@@ -8606,6 +8654,43 @@ function consumeInterruptRequest() {
   _set("don_combo_last_run_interrupt_consumed", true);
   return true;
 }
+function currentBeachQuarantine() {
+  return quarantinedBeachMinutes(kolmafia.getProperty(BEACH_RECOVERY_PREF), Number(kolmafia.myId()), kolmafia.gamedayToInt());
+}
+
+// Recovery spends no free walk or adventure and never resends the pending
+// native command. A historical coordinate alone cannot prove a successful
+// comb, so recovered actions stay out of loot, training and completed counts.
+function recoverPriorBeachAction() {
+  var coords = kolmafia.getProperty(BEACH_PENDING_PREF);
+  if (!coords) return;
+  var minute = parsePendingBeachCoords(coords);
+  var player = Number(kolmafia.myId());
+  var gameday = kolmafia.gamedayToInt();
+  if (kolmafia.currentRound() !== 0 || kolmafia.fightFollowsChoice() || kolmafia.choiceFollowsFight() || kolmafia.inMultiFight() || kolmafia.handlingChoice() && kolmafia.lastChoice() !== 1388) throw new Error("Finish the active fight or unrelated choice, then run doncombo again.");
+  var raw = kolmafia.getProperty(BEACH_RECOVERY_PREF);
+  var next = planBeachRecovery(raw, coords, {
+    player,
+    gameday,
+    recoveredAt: new Date().toISOString(),
+    freeUsed: get("_freeBeachWalksUsed", 0),
+    adventures: kolmafia.myAdventures()
+  });
+  // Commit the quarantine BEFORE releasing the pending-action interlock.
+  kolmafia.setProperty(BEACH_RECOVERY_PREF, next);
+  if (kolmafia.getProperty(BEACH_RECOVERY_PREF) !== next) throw new Error("Could not persist Beach Comb recovery ledger.");
+
+  // If the failed run left the beach choice open, leave it (option 5).
+  // Never visit/wander/comb to gather recovery evidence or close other choices.
+  var freeUsed = get("_freeBeachWalksUsed", 0);
+  var adventures = kolmafia.myAdventures();
+  if (kolmafia.handlingChoice() && kolmafia.lastChoice() === 1388) kolmafia.runChoice(5);
+  if (!safeToKmail()) throw new Error("Could not safely exit the Beach Comb choice; try again after leaving it.");
+  if (Number(kolmafia.myId()) !== player || kolmafia.gamedayToInt() !== gameday || get("_freeBeachWalksUsed", 0) !== freeUsed || kolmafia.myAdventures() !== adventures || kolmafia.getProperty(BEACH_PENDING_PREF) !== coords || kolmafia.getProperty(BEACH_RECOVERY_PREF) !== next) throw new Error("Beach Comb state changed during recovery; pending action preserved.");
+  kolmafia.setProperty(BEACH_PENDING_PREF, "");
+  if (kolmafia.getProperty(BEACH_PENDING_PREF)) throw new Error("Could not clear the recovered pending action.");
+  kolmafia.print("DON_COMBO_RECOVERY coords=".concat(coords, " disposition=unverified-abandoned skip_minute=").concat(minute, " gameday=").concat(gameday, "; no comb replayed."), HIGHLIGHT);
+}
 function _comb(tile) {
   // Here, we destructure the BeachTile object into three separate variables
   // It's going to be really tedious to write tile.minute and tile.row all the time
@@ -8613,6 +8698,7 @@ function _comb(tile) {
   var minute = tile.minute,
     row = tile.row,
     column = tile.column;
+  if (kolmafia.getProperty(BEACH_PENDING_PREF) || currentBeachQuarantine().has(minute)) throw new Error("Beach minute ".concat(minute, " is blocked by recovery; no comb sent."));
   // Read-only choice snapshot; never navigates or changes preferences.
   var logBeachChoiceState = phase => {
     kolmafia.print("DON_COMBO_CHOICE_STATE phase=".concat(phase, " expected_minute=").concat(minute, " handling=").concat(kolmafia.handlingChoice(), " choice=").concat(kolmafia.lastChoice(), " combing=").concat(get("_beachCombing", false), " minute=").concat(get("_beachMinutes", 0)), "gray");
@@ -8658,10 +8744,12 @@ function _comb(tile) {
   var performVerifiedComb = (actualRow, actualColumn) => {
     var _activeSpendCheckpoin;
     ensureBeachChoice();
+    if (kolmafia.getProperty(BEACH_PENDING_PREF) || currentBeachQuarantine().has(minute)) throw new Error("Beach Comb recovery interlock changed; no comb sent.");
     var coords = "".concat(minute, ",").concat(actualRow, ",").concat(actualColumn);
     // Persist pending before sending an irreversible action. No automatic retry.
     kolmafia.setProperty("don_combo_last_run_unverified_action", coords);
     ensureBeachChoice(); // Preference listeners must not invalidate the choice.
+    if (kolmafia.getProperty(BEACH_PENDING_PREF) !== coords || currentBeachQuarantine().has(minute)) throw new Error("Beach Comb pending record or recovery quarantine changed; no comb sent.");
     // The CLI logs an attempted square before the HTTP response; it is not
     // a receipt. KoLmafia's BeachManager changes the targeted layout tile
     // to 'c' only after receiving the server's successful "You comb" text.
@@ -8893,7 +8981,7 @@ function comb() {
   var rowVisible = tile.row > rowsHidden;
 
   // If the row is visible and this has not been observed as a false rare
-  var shouldComb = rowVisible && !isFalseRare(tile);
+  var shouldComb = rowVisible && !isFalseRare(tile) && !currentBeachQuarantine().has(tile.minute);
   if (shouldComb) _comb(tile);
 
   // We increment our lastTileCombed regardless of whether we actually comb it
@@ -8911,7 +8999,13 @@ function loadShadowTop11Route(requestedCombs) {
   if (!raw) kolmafia.abort("No frozen Shadow Route Lab snapshot; refresh first.");
   var snapshot = JSON.parse(raw);
   var invalid = new Set(getFalseRares().map(tile => "".concat(tile.minute, ",").concat(tile.row, ",").concat(tile.column)));
-  var parameters = [snapshot, rareTiles, invalid, Number(kolmafia.myId()), kolmafia.gamedayToInt(), get("_freeBeachWalksUsed", 0), Date.now() / 1000];
+  var quarantine = currentBeachQuarantine();
+  // Filter only recovery exclusions; retain the compiler's fail-closed
+  // checks for every other candidate and keep the original scores frozen.
+  var eligibleSnapshot = _objectSpread2(_objectSpread2({}, snapshot), {}, {
+    candidates: snapshot.candidates.filter(candidate => !quarantine.has(candidate.minute))
+  });
+  var parameters = [eligibleSnapshot, rareTiles, invalid, Number(kolmafia.myId()), kolmafia.gamedayToInt(), get("_freeBeachWalksUsed", 0), Date.now() / 1000];
   var route = requestedCombs === undefined ? compileShadowTop11.apply(void 0, parameters) : compileWaterSheepRoute.apply(void 0, parameters.concat([requestedCombs, freeOnly]));
   // Bind the verified route and the scores to the SAME parsed snapshot.
   // Never re-read a possibly replaced runtime file after compilation.
@@ -8982,6 +9076,7 @@ function main(args) {
     kolmafia.print("DonCombo extended CLI active (collision-resistant entrypoint: doncombo).", HIGHLIGHT);
     kolmafia.print("Commands: doncombo N | doncombo watersheep-N | doncombo watersheep-free | doncombo shadow11");
     kolmafia.print("Read-only: doncombo info | doncombo help | doncombo lifetime | doncombo watersheep-preview");
+    kolmafia.print("Recovery: doncombo recover (resolve pending action without starting new combs).");
     kolmafia.print("Compatibility entrypoint: combo N (may conflict with upstream loathers/combo).");
     kolmafia.print("No beach walks or WaterSheep requests were made by this diagnostic.");
     return;
@@ -9016,11 +9111,17 @@ function main(args) {
   // We do this by first tracking what the session results are right now
   // Later, we will subtract these items and meat from our final results
   if (get("don_combo_running", false)) kolmafia.abort("Another Combo run is already active.");
-  // A previous native action with indeterminate outcome cannot be replayed.
-  // Clearing this preference requires human reconciliation of game/session
-  // receipts; never silently wipe it while starting a new run.
-  var unresolvedAction = kolmafia.getProperty("don_combo_last_run_unverified_action");
-  if (unresolvedAction) kolmafia.abort("Unresolved prior Beach Comb action (".concat(unresolvedAction, "); manual reconciliation required. No new combs started."));
+  try {
+    recoverPriorBeachAction();
+    // A corrupt ledger must fail closed even without a pending action.
+    currentBeachQuarantine();
+  } catch (error) {
+    kolmafia.abort("Beach Comb recovery blocked: ".concat(error instanceof Error ? error.message : String(error), " No new combs started."));
+  }
+  if (args === "recover") {
+    kolmafia.print("Beach Comb recovery complete. No new combs started.", HIGHLIGHT);
+    return;
+  }
   kolmafia.print("+ Runtime timer started: ".concat(new Date(invocationStartMs).toISOString()), "gray");
   var rawArg = typeof args === "string" ? args.trim() : args;
   var shadow11 = rawArg === "shadow11";
@@ -9079,6 +9180,11 @@ function main(args) {
   var combs = frozenRoute ? frozenRoute.length : typeof args === "string" ? parseInt(args) : args ?? 11 - get("_freeBeachWalksUsed");
   if (!Number.isInteger(combs) || isNaN(combs)) kolmafia.abort("Invalid argument!");
   if (combs <= 0) return;
+  if (!frozenRoute) {
+    var rowsHidden = 4 - Math.abs(4 - (1 + kolmafia.gamedayToInt() % 8));
+    var quarantine = currentBeachQuarantine();
+    if (!getShuffledArray().some(tile => tile.row > rowsHidden && !isFalseRare(tile) && !quarantine.has(tile.minute))) kolmafia.abort("No eligible Beach Comb targets remain; no combs started.");
+  }
   var oldFilter = get("logPreferenceChangeFilter");
   _set("don_combo_running", true);
   _set("don_combo_last_run_status", "running");

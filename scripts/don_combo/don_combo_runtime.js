@@ -154,6 +154,38 @@ function _unsupportedIterableToArray(r, a) {
   }
 }
 
+// An ambiguous old action is never counted as verified or replayed. Persist
+// its abandonment and exclude its entire minute (fallbacks can select a
+// different tile at the same minute) for the rest of the current game day.
+var BEACH_RECOVERY_PREF = "don_combo_recovered_actions";
+function parsePendingBeachCoords(coords) {
+  var match = /^([1-9]\d{0,4}),([1-9]|10),([0-9])$/.exec(coords);
+  if (!match || Number(match[1]) > 10000) throw new Error("Malformed pending Beach Comb coordinates.");
+  return Number(match[1]);
+}
+function recoveryRecords(raw) {
+  if (!raw) return [];
+  var records = JSON.parse(raw);
+  if (!Array.isArray(records)) throw new Error("Invalid Beach Comb recovery ledger.");
+  var _iterator2 = _createForOfIteratorHelper(records),
+    _step2;
+  try {
+    for (_iterator2.s(); !(_step2 = _iterator2.n()).done;) {
+      var record = _step2.value;
+      if (!record || !Number.isSafeInteger(record.player) || record.player <= 0 || !Number.isSafeInteger(record.gameday) || record.gameday < 0 || typeof record.coords !== "string" || record.disposition !== "unverified-abandoned" || typeof record.recoveredAt !== "string" || !Number.isFinite(Date.parse(record.recoveredAt)) || !Number.isInteger(record.freeUsed) || record.freeUsed < 0 || record.freeUsed > 11 || !Number.isInteger(record.adventures) || record.adventures < 0) throw new Error("Invalid Beach Comb recovery ledger entry.");
+      parsePendingBeachCoords(record.coords);
+    }
+  } catch (err) {
+    _iterator2.e(err);
+  } finally {
+    _iterator2.f();
+  }
+  return records;
+}
+function quarantinedBeachMinutes(raw, player, gameday) {
+  return new Set(recoveryRecords(raw).filter(record => record.player === player && record.gameday === gameday).map(record => parsePendingBeachCoords(record.coords)));
+}
+
 var WATERSHEEP_EVIDENCE_CONTRACT = "don-combo-watersheep-evidence/v1";
 function fact(kind, name, state, value, source) {
   return {
@@ -1589,10 +1621,11 @@ function comboBaseline(points) {
   var day = 1 + kolmafia.gamedayToInt() % 8;
   var rowsHidden = 4 - Math.abs(4 - day);
   var last = n(kolmafia.getProperty("combo_lastTileCombed"), 0);
+  var quarantine = quarantinedBeachMinutes(kolmafia.getProperty(BEACH_RECOVERY_PREF), n(kolmafia.myId()), kolmafia.gamedayToInt());
   for (var step = 1; step <= shuffled.length; step++) {
     var index = (last + step) % shuffled.length;
     var tile = shuffled[index];
-    if (tile.row > rowsHidden && !tile.false_rare) {
+    if (tile.row > rowsHidden && !tile.false_rare && !quarantine.has(tile.minute)) {
       return {
         minute: tile.minute,
         row: tile.row,
@@ -1800,7 +1833,8 @@ function candidateFrontier(ledger, baseline, points, recoveryLedger, historicalI
   var current = n(kolmafia.getProperty("_beachMinutes"));
   var day = 1 + kolmafia.gamedayToInt() % 8;
   var rowsHidden = 4 - Math.abs(4 - day);
-  var eligible = points.filter(t => !t.false_rare && t.row > rowsHidden);
+  var quarantine = quarantinedBeachMinutes(kolmafia.getProperty(BEACH_RECOVERY_PREF), n(kolmafia.myId()), kolmafia.gamedayToInt());
+  var eligible = points.filter(t => !t.false_rare && t.row > rowsHidden && !quarantine.has(t.minute));
   var grouped = new Map();
   var _iterator6 = _createForOfIteratorHelper(eligible),
     _step6;

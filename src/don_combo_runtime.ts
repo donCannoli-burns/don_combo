@@ -13,6 +13,7 @@ import {
   visitUrl,
 } from "kolmafia";
 
+import { BEACH_RECOVERY_PREF, quarantinedBeachMinutes } from "./runtime/beach-action-guard";
 import {
   type BeachTile,
   type Candidate,
@@ -245,10 +246,15 @@ function comboBaseline(points: RarePoint[]) {
   const day = 1 + (gamedayToInt() % 8);
   const rowsHidden = 4 - Math.abs(4 - day);
   const last = n(getProperty("combo_lastTileCombed"), 0);
+  const quarantine = quarantinedBeachMinutes(
+    getProperty(BEACH_RECOVERY_PREF),
+    n(myId()),
+    gamedayToInt(),
+  );
   for (let step = 1; step <= shuffled.length; step++) {
     const index = (last + step) % shuffled.length;
     const tile = shuffled[index];
-    if (tile.row > rowsHidden && !tile.false_rare) {
+    if (tile.row > rowsHidden && !tile.false_rare && !quarantine.has(tile.minute)) {
       return {
         minute: tile.minute,
         row: tile.row,
@@ -508,7 +514,14 @@ function candidateFrontier(
   const current = n(getProperty("_beachMinutes"));
   const day = 1 + (gamedayToInt() % 8);
   const rowsHidden = 4 - Math.abs(4 - day);
-  const eligible = points.filter((t) => !t.false_rare && t.row > rowsHidden);
+  const quarantine = quarantinedBeachMinutes(
+    getProperty(BEACH_RECOVERY_PREF),
+    n(myId()),
+    gamedayToInt(),
+  );
+  const eligible = points.filter(
+    (t) => !t.false_rare && t.row > rowsHidden && !quarantine.has(t.minute),
+  );
   const grouped = new Map<number, RarePoint[]>();
   for (const tile of eligible) {
     const list = grouped.get(tile.minute) || [];

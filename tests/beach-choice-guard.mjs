@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
 
 import {
+  BEACH_PENDING_PREF,
+  BEACH_RECOVERY_PREF,
   beachChoiceReady,
   parseBeachMinuteProperty,
+  parsePendingBeachCoords,
+  planBeachRecovery,
+  quarantinedBeachMinutes,
   verifyBeachCombTransition,
 } from "../src/runtime/beach-action-guard.ts";
 
@@ -187,13 +193,14 @@ assert.ok(
   comb.indexOf("if (activeSpendCheckpoint)") > receipt &&
     comb.indexOf("if (activeSpendCheckpoint)") < cleared,
 );
-assert.match(source, /manual reconciliation required\. No new combs started/);
+assert.match(source, /Beach Comb recovery blocked:.*No new combs started/);
+assert.ok(source.indexOf("recoverPriorBeachAction();") < source.indexOf("const freeRemaining ="));
 assert.match(source, /activeSpendCheckpoint = \{/);
 assert.match(source, /activeSpendCheckpoint = null/);
 assert.equal(
   (source.match(/setProperty\("don_combo_last_run_unverified_action", ""\)/g) || []).length,
   1,
-  "Only confirmed action may clear its pending record",
+  "Normal action only clears on verified receipt; recovery uses the separate interlock",
 );
 assert.equal((comb.match(/performVerifiedComb\(/g) || []).length, 6);
 assert.ok(comb.indexOf("performVerifiedComb(") < comb.indexOf("finishObservation("));
@@ -218,3 +225,120 @@ assert.equal((comb.match(/get\("_beachMinutes", 0\)/g) || []).length, 1); // dia
 console.log(
   "Beach choice recovery, verified state/resource receipt, and no-retry boundaries: PASS",
 );
+
+// Legacy coordinate-only record, multiple recoveries, rollover and account scope.
+const recoveryState = {
+  player: 12345,
+  gameday: 100,
+  recoveredAt: "2026-12-17T12:00:00.000Z",
+  freeUsed: 8,
+  adventures: 10,
+};
+const ledger = planBeachRecovery("", "9343,5,9", recoveryState);
+assert.equal(JSON.parse(ledger)[0].disposition, "unverified-abandoned");
+assert.deepEqual([...quarantinedBeachMinutes(ledger, recoveryState.player, 100)], [9343]);
+assert.equal(planBeachRecovery(ledger, "9343,5,9", recoveryState), ledger);
+const multiple = planBeachRecovery(ledger, "6516,2,0", recoveryState);
+assert.deepEqual([...quarantinedBeachMinutes(multiple, recoveryState.player, 100)], [9343, 6516]);
+assert.equal(quarantinedBeachMinutes(multiple, recoveryState.player, 101).size, 0);
+assert.equal(quarantinedBeachMinutes(multiple, 1234, 100).size, 0);
+for (const coords of ["", "0,5,9", "10001,5,9", "9343,0,9", "9343,5,10", "9343,5,9 "])
+  assert.throws(() => parsePendingBeachCoords(coords));
+assert.throws(() => planBeachRecovery("garbage", "9343,5,9", recoveryState));
+assert.throws(() => planBeachRecovery("", "9343,5,9", { ...recoveryState, freeUsed: 12 }));
+
+// Exercise actual startup recovery in a simulated KoLmafia runtime. No
+// network, game actions, model calls, or invented verified receipts.
+const recoverySource = source
+  .slice(source.indexOf("function recoverPriorBeachAction("), source.indexOf("function _comb("))
+  .replace("(): void", "()");
+function simulate({
+  choice = 0,
+  pending = "9343,5,9",
+  failWrite = false,
+  failExit = false,
+  failClear = false,
+  exitSpends = false,
+  combat = false,
+  journal = "",
+} = {}) {
+  const prefs = new Map([
+    [BEACH_PENDING_PREF, pending],
+    [BEACH_RECOVERY_PREF, journal],
+  ]);
+  const calls = [];
+  let adventures = recoveryState.adventures;
+  const context = {
+    BEACH_PENDING_PREF,
+    BEACH_RECOVERY_PREF,
+    parsePendingBeachCoords,
+    planBeachRecovery,
+    getProperty: (key) => prefs.get(key) || "",
+    setProperty: (key, value) => {
+      calls.push(key);
+      if (!(failWrite && key === BEACH_RECOVERY_PREF) && !(failClear && key === BEACH_PENDING_PREF))
+        prefs.set(key, value);
+    },
+    myId: () => String(recoveryState.player),
+    gamedayToInt: () => recoveryState.gameday,
+    currentRound: () => (combat ? 1 : 0),
+    fightFollowsChoice: () => false,
+    choiceFollowsFight: () => false,
+    inMultiFight: () => false,
+    handlingChoice: () => choice !== 0,
+    lastChoice: () => choice,
+    get: () => recoveryState.freeUsed,
+    myAdventures: () => adventures,
+    runChoice: (option) => {
+      calls.push(option);
+      assert.equal(choice, 1388);
+      assert.equal(option, 5);
+      if (!failExit) choice = 0;
+      if (exitSpends) adventures--;
+    },
+    safeToKmail: () => choice === 0 && !combat,
+    print: () => {},
+    HIGHLIGHT: "blue",
+  };
+  let error;
+  try {
+    runInNewContext(recoverySource + "\nrecoverPriorBeachAction();", context);
+  } catch (caught) {
+    error = caught;
+  }
+  return { prefs, calls, error };
+}
+const recovered = simulate({ choice: 1388 });
+assert.equal(recovered.error, undefined);
+assert.deepEqual(recovered.calls, [BEACH_RECOVERY_PREF, 5, BEACH_PENDING_PREF]);
+assert.equal(recovered.prefs.get(BEACH_PENDING_PREF), "");
+assert.ok(
+  quarantinedBeachMinutes(recovered.prefs.get(BEACH_RECOVERY_PREF), recoveryState.player, 100).has(
+    9343,
+  ),
+);
+assert.deepEqual(simulate({ pending: "" }).calls, []);
+for (const options of [
+  { choice: 1234 },
+  { combat: true },
+  { failWrite: true },
+  { choice: 1388, failExit: true },
+  { choice: 1388, exitSpends: true },
+  { journal: "bad JSON" },
+]) {
+  const blocked = simulate(options);
+  assert.ok(blocked.error);
+  assert.equal(blocked.prefs.get(BEACH_PENDING_PREF), "9343,5,9");
+  assert.ok(!blocked.calls.includes(BEACH_PENDING_PREF));
+}
+const uncleared = simulate({ failClear: true });
+assert.ok(uncleared.error);
+assert.equal(uncleared.prefs.get(BEACH_PENDING_PREF), "9343,5,9");
+assert.equal(simulate({ journal: uncleared.prefs.get(BEACH_RECOVERY_PREF) }).error, undefined);
+assert.equal(simulate({ journal: ledger }).prefs.get(BEACH_RECOVERY_PREF), ledger);
+assert.ok(source.includes("!currentBeachQuarantine().has(tile.minute)"));
+assert.ok(source.includes("!quarantine.has(candidate.minute)"));
+assert.ok(source.includes("currentBeachQuarantine().has(minute)"));
+const runtime = readFileSync(new URL("../src/don_combo_runtime.ts", import.meta.url), "utf8");
+assert.equal((runtime.match(/!quarantine.has\(t(?:ile)?\.minute\)/g) || []).length, 2);
+console.log("Beach action self-recovery, quarantine, rollover and no-replay regression: PASS");

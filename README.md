@@ -52,6 +52,24 @@ call don_combo/doncombo.js info
 call don_combo/doncombo.js watersheep-30
 ```
 
+### Automatic pending Beach Comb recovery
+
+If a native comb leaves an unresolved action, the current run stops without
+retrying it. On the next gameplay invocation, DonCombo archives the pending
+coordinates and current resource counters in `don_combo_recovered_actions`,
+marked `unverified-abandoned`. It excludes that entire beach minute for the
+remainder of the current KoL day, including fallback tiles, and then clears
+the pending interlock. Both ordinary and WaterSheep routes respect the
+exclusion. No loot, success receipt, or model-training event is invented.
+
+Run `doncombo recover` to resolve a pending action without starting new
+combs. Recovery never calls beach wander or beach comb; it only exits an
+open Beach Comb choice if necessary. An active fight, unrelated choice,
+malformed pending record, invalid ledger, or failed persistence keeps the
+interlock intact. A valid archived action becomes eligible again on the
+next KoL day; the audit records remain. Recovery does not refund any
+previously spent walks or adventures.
+
 **Do not run `combo 1` to test which implementation is selected: it
 spends a beach comb.** To keep the old `combo` command reliably mapped
 to the downstream variant, remove the upstream `loathers/combo` Git

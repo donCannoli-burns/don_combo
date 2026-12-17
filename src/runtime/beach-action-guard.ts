@@ -127,3 +127,84 @@ export function verifyBeachCombTransition(e: NativeCombEvidence): VerifiedCombTr
     tileFlipped: before !== "c",
   };
 }
+
+// An ambiguous old action is never counted as verified or replayed. Persist
+// its abandonment and exclude its entire minute (fallbacks can select a
+// different tile at the same minute) for the rest of the current game day.
+export const BEACH_RECOVERY_PREF = "don_combo_recovered_actions";
+export const BEACH_PENDING_PREF = "don_combo_last_run_unverified_action";
+
+type RecoveryRecord = {
+  player: number;
+  gameday: number;
+  coords: string;
+  disposition: "unverified-abandoned";
+  recoveredAt: string;
+  freeUsed: number;
+  adventures: number;
+};
+
+export function parsePendingBeachCoords(coords: string): number {
+  const match = /^([1-9]\d{0,4}),([1-9]|10),([0-9])$/.exec(coords);
+  if (!match || Number(match[1]) > 10000)
+    throw new Error("Malformed pending Beach Comb coordinates.");
+  return Number(match[1]);
+}
+
+function recoveryRecords(raw: string): RecoveryRecord[] {
+  if (!raw) return [];
+  const records: unknown = JSON.parse(raw);
+  if (!Array.isArray(records)) throw new Error("Invalid Beach Comb recovery ledger.");
+  for (const record of records) {
+    if (
+      !record ||
+      !Number.isSafeInteger(record.player) ||
+      record.player <= 0 ||
+      !Number.isSafeInteger(record.gameday) ||
+      record.gameday < 0 ||
+      typeof record.coords !== "string" ||
+      record.disposition !== "unverified-abandoned" ||
+      typeof record.recoveredAt !== "string" ||
+      !Number.isFinite(Date.parse(record.recoveredAt)) ||
+      !Number.isInteger(record.freeUsed) ||
+      record.freeUsed < 0 ||
+      record.freeUsed > 11 ||
+      !Number.isInteger(record.adventures) ||
+      record.adventures < 0
+    )
+      throw new Error("Invalid Beach Comb recovery ledger entry.");
+    parsePendingBeachCoords(record.coords);
+  }
+  return records;
+}
+
+export function quarantinedBeachMinutes(raw: string, player: number, gameday: number): Set<number> {
+  return new Set(
+    recoveryRecords(raw)
+      .filter((record) => record.player === player && record.gameday === gameday)
+      .map((record) => parsePendingBeachCoords(record.coords)),
+  );
+}
+
+export function planBeachRecovery(
+  raw: string,
+  coords: string,
+  state: Omit<RecoveryRecord, "coords" | "disposition">,
+): string {
+  parsePendingBeachCoords(coords);
+  const records = recoveryRecords(raw);
+  // Idempotent if the process stopped after quarantine but before clearing
+  // pending. Never replace or erase the original recovery evidence.
+  if (
+    records.some(
+      (r) => r.player === state.player && r.gameday === state.gameday && r.coords === coords,
+    )
+  )
+    return raw;
+  const next = JSON.stringify([
+    ...records,
+    { ...state, coords, disposition: "unverified-abandoned" },
+  ]);
+  recoveryRecords(next);
+  return next;
+}

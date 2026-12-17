@@ -25,8 +25,13 @@ import { $items, get, Kmail, property, Session, set, sinceKolmafiaRevision } fro
 
 import { prepareWaterSheepRoute, traceTargetPrediction } from "./don_combo_runtime";
 import {
+  BEACH_PENDING_PREF,
+  BEACH_RECOVERY_PREF,
   beachChoiceReady,
   parseBeachMinuteProperty,
+  parsePendingBeachCoords,
+  planBeachRecovery,
+  quarantinedBeachMinutes,
   verifyBeachCombTransition,
 } from "./runtime/beach-action-guard";
 import {
@@ -242,11 +247,73 @@ function consumeInterruptRequest(): boolean {
   return true;
 }
 
+function currentBeachQuarantine(): Set<number> {
+  return quarantinedBeachMinutes(getProperty(BEACH_RECOVERY_PREF), Number(myId()), gamedayToInt());
+}
+
+// Recovery spends no free walk or adventure and never resends the pending
+// native command. A historical coordinate alone cannot prove a successful
+// comb, so recovered actions stay out of loot, training and completed counts.
+function recoverPriorBeachAction(): void {
+  const coords = getProperty(BEACH_PENDING_PREF);
+  if (!coords) return;
+  const minute = parsePendingBeachCoords(coords);
+  const player = Number(myId());
+  const gameday = gamedayToInt();
+  if (
+    currentRound() !== 0 ||
+    fightFollowsChoice() ||
+    choiceFollowsFight() ||
+    inMultiFight() ||
+    (handlingChoice() && lastChoice() !== 1388)
+  )
+    throw new Error("Finish the active fight or unrelated choice, then run doncombo again.");
+
+  const raw = getProperty(BEACH_RECOVERY_PREF);
+  const next = planBeachRecovery(raw, coords, {
+    player,
+    gameday,
+    recoveredAt: new Date().toISOString(),
+    freeUsed: get("_freeBeachWalksUsed", 0),
+    adventures: myAdventures(),
+  });
+  // Commit the quarantine BEFORE releasing the pending-action interlock.
+  setProperty(BEACH_RECOVERY_PREF, next);
+  if (getProperty(BEACH_RECOVERY_PREF) !== next)
+    throw new Error("Could not persist Beach Comb recovery ledger.");
+
+  // If the failed run left the beach choice open, leave it (option 5).
+  // Never visit/wander/comb to gather recovery evidence or close other choices.
+  const freeUsed = get("_freeBeachWalksUsed", 0);
+  const adventures = myAdventures();
+  if (handlingChoice() && lastChoice() === 1388) runChoice(5);
+  if (!safeToKmail())
+    throw new Error("Could not safely exit the Beach Comb choice; try again after leaving it.");
+  if (
+    Number(myId()) !== player ||
+    gamedayToInt() !== gameday ||
+    get("_freeBeachWalksUsed", 0) !== freeUsed ||
+    myAdventures() !== adventures ||
+    getProperty(BEACH_PENDING_PREF) !== coords ||
+    getProperty(BEACH_RECOVERY_PREF) !== next
+  )
+    throw new Error("Beach Comb state changed during recovery; pending action preserved.");
+  setProperty(BEACH_PENDING_PREF, "");
+  if (getProperty(BEACH_PENDING_PREF))
+    throw new Error("Could not clear the recovered pending action.");
+  print(
+    `DON_COMBO_RECOVERY coords=${coords} disposition=unverified-abandoned skip_minute=${minute} gameday=${gameday}; no comb replayed.`,
+    HIGHLIGHT,
+  );
+}
+
 function _comb(tile: BeachTile): void {
   // Here, we destructure the BeachTile object into three separate variables
   // It's going to be really tedious to write tile.minute and tile.row all the time
   // So this is nice looking
   const { minute, row, column } = tile;
+  if (getProperty(BEACH_PENDING_PREF) || currentBeachQuarantine().has(minute))
+    throw new Error(`Beach minute ${minute} is blocked by recovery; no comb sent.`);
   // Read-only choice snapshot; never navigates or changes preferences.
   const logBeachChoiceState = (phase: string): void => {
     print(
@@ -314,10 +381,14 @@ function _comb(tile: BeachTile): void {
 
   const performVerifiedComb = (actualRow: number, actualColumn: number): string => {
     ensureBeachChoice();
+    if (getProperty(BEACH_PENDING_PREF) || currentBeachQuarantine().has(minute))
+      throw new Error("Beach Comb recovery interlock changed; no comb sent.");
     const coords = `${minute},${actualRow},${actualColumn}`;
     // Persist pending before sending an irreversible action. No automatic retry.
     setProperty("don_combo_last_run_unverified_action", coords);
     ensureBeachChoice(); // Preference listeners must not invalidate the choice.
+    if (getProperty(BEACH_PENDING_PREF) !== coords || currentBeachQuarantine().has(minute))
+      throw new Error("Beach Comb pending record or recovery quarantine changed; no comb sent.");
     // The CLI logs an attempted square before the HTTP response; it is not
     // a receipt. KoLmafia's BeachManager changes the targeted layout tile
     // to 'c' only after receiving the server's successful "You comb" text.
@@ -583,7 +654,7 @@ function comb(): boolean {
   const rowVisible = tile.row > rowsHidden;
 
   // If the row is visible and this has not been observed as a false rare
-  const shouldComb = rowVisible && !isFalseRare(tile);
+  const shouldComb = rowVisible && !isFalseRare(tile) && !currentBeachQuarantine().has(tile.minute);
 
   if (shouldComb) _comb(tile);
 
@@ -603,8 +674,15 @@ function loadShadowTop11Route(requestedCombs?: number, freeOnly = true): BeachTi
   const invalid = new Set(
     getFalseRares().map((tile) => `${tile.minute},${tile.row},${tile.column}`),
   );
+  const quarantine = currentBeachQuarantine();
+  // Filter only recovery exclusions; retain the compiler's fail-closed
+  // checks for every other candidate and keep the original scores frozen.
+  const eligibleSnapshot = {
+    ...snapshot,
+    candidates: snapshot.candidates.filter((candidate) => !quarantine.has(candidate.minute)),
+  };
   const parameters = [
-    snapshot,
+    eligibleSnapshot,
     rareTiles,
     invalid,
     Number(myId()),
@@ -666,6 +744,7 @@ export function main(args?: string | number): void {
     print(
       "Read-only: doncombo info | doncombo help | doncombo lifetime | doncombo watersheep-preview",
     );
+    print("Recovery: doncombo recover (resolve pending action without starting new combs).");
     print("Compatibility entrypoint: combo N (may conflict with upstream loathers/combo).");
     print("No beach walks or WaterSheep requests were made by this diagnostic.");
     return;
@@ -709,14 +788,19 @@ export function main(args?: string | number): void {
   // We do this by first tracking what the session results are right now
   // Later, we will subtract these items and meat from our final results
   if (get("don_combo_running", false)) abort("Another Combo run is already active.");
-  // A previous native action with indeterminate outcome cannot be replayed.
-  // Clearing this preference requires human reconciliation of game/session
-  // receipts; never silently wipe it while starting a new run.
-  const unresolvedAction = getProperty("don_combo_last_run_unverified_action");
-  if (unresolvedAction)
+  try {
+    recoverPriorBeachAction();
+    // A corrupt ledger must fail closed even without a pending action.
+    currentBeachQuarantine();
+  } catch (error) {
     abort(
-      `Unresolved prior Beach Comb action (${unresolvedAction}); manual reconciliation required. No new combs started.`,
+      `Beach Comb recovery blocked: ${error instanceof Error ? error.message : String(error)} No new combs started.`,
     );
+  }
+  if (args === "recover") {
+    print("Beach Comb recovery complete. No new combs started.", HIGHLIGHT);
+    return;
+  }
   print(`+ Runtime timer started: ${new Date(invocationStartMs).toISOString()}`, "gray");
   const rawArg = typeof args === "string" ? args.trim() : args;
   const shadow11 = rawArg === "shadow11";
@@ -800,6 +884,16 @@ export function main(args?: string | number): void {
       : (args ?? 11 - get("_freeBeachWalksUsed"));
   if (!Number.isInteger(combs) || isNaN(combs)) abort("Invalid argument!");
   if (combs <= 0) return;
+  if (!frozenRoute) {
+    const rowsHidden = 4 - Math.abs(4 - (1 + (gamedayToInt() % 8)));
+    const quarantine = currentBeachQuarantine();
+    if (
+      !getShuffledArray().some(
+        (tile) => tile.row > rowsHidden && !isFalseRare(tile) && !quarantine.has(tile.minute),
+      )
+    )
+      abort("No eligible Beach Comb targets remain; no combs started.");
+  }
   const oldFilter = get("logPreferenceChangeFilter");
   set("don_combo_running", true);
   set("don_combo_last_run_status", "running");

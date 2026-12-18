@@ -56,9 +56,12 @@ assert.match(main, /please wait \$\{prescoreWaitPhrase\(wsCount\)\} \(estimated\
 assert.match(main, /prepareWaterSheepRoute\(wsCount, \(completed, total\) =>/);
 assert.match(main, /prescoreProgressNotice\(completed, total, lastPrintedRemaining\)/);
 assert.match(main, /pre-scoring complete; ranked snapshot saved/);
-assert.match(runtime, /function buildRuntime\(frontierSize = 16, onScored\?/);
+assert.match(runtime, /function buildRuntime\(\s*frontierSize = 16,\s*onScored\?/);
 assert.match(runtime, /scoredCount\+\+;\s*onScored\?\.\(scoredCount, candidates\.length\)/);
-assert.match(runtime, /const result = buildRuntime\(Math\.max\(16, requestedCombs\), onScored\)/);
+assert.match(
+  runtime,
+  /const result = buildRuntime\(Math\.max\(16, requestedCombs\), onScored, true\)/,
+);
 assert.match(runtime, /if \(\s*result\.watersheep\.status !== "ready"/);
 assert.match(runtime, /writeRuntime\(result\);/);
 console.log(

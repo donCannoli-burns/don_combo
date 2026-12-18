@@ -40,6 +40,7 @@ type NativeCombEvidence = {
   adventuresAfter: number;
   freeOnly: boolean;
   nativeOutput?: string;
+  sandGained?: number;
 };
 
 export type VerifiedCombTransition = {
@@ -118,6 +119,32 @@ export function verifyBeachCombTransition(e: NativeCombEvidence): VerifiedCombTr
       spend: freeSpent ? "free" : "paid",
       tileFlipped: false,
     };
+  }
+  // Some rough-sand responses award grains but leave the entire layout stale.
+  // Require actual new inventory inside this one command. If the capture
+  // contains request lines, require a single matching one (1-based column).
+  if (before === "r" && e.beforeLayout === e.afterLayout) {
+    const rows = e.beforeLayout.split(",");
+    const distinct = new Set(rows.map((part) => part.split(":")[0]));
+    const requests = nativeOutput.match(/Combing square[^\r\n<]*/gi) || [];
+    const expected = `Combing square ${e.row},${e.column + 1} (${
+      e.expectedMinute
+    } minutes down the beach)`;
+    const gained = e.sandGained ?? 0;
+    if (
+      Number.isSafeInteger(gained) &&
+      gained > 0 &&
+      distinct.size === rows.length &&
+      rows.every((part) => /^(?:[1-9]|10):[A-Za-z?]{10}$/.test(part)) &&
+      (requests.length === 0 || (requests.length === 1 && requests[0].trim() === expected))
+    ) {
+      return {
+        verified: true,
+        reason: "single-spend-rough-sand-inventory-with-stale-layout",
+        spend: freeSpent ? "free" : "paid",
+        tileFlipped: false,
+      };
+    }
   }
   if (before === null || after !== "c") return failed("no-target-tile-confirmation");
   return {

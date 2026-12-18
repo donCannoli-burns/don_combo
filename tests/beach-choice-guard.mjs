@@ -342,3 +342,67 @@ assert.ok(source.includes("currentBeachQuarantine().has(minute)"));
 const runtime = readFileSync(new URL("../src/don_combo_runtime.ts", import.meta.url), "utf8");
 assert.equal((runtime.match(/!quarantine.has\(t(?:ile)?\.minute\)/g) || []).length, 2);
 console.log("Beach action self-recovery, quarantine, rollover and no-replay regression: PASS");
+// 9472,3,0 was rough. The pre-combed planned target led to a fallback.
+// KoLmafia displays the column as 1 and left the cached layout unchanged.
+const layout9472 =
+  "3:rrrrrrrrrr,4:rrrrrrrrrr,5:rrrcrrrrrr,6:rrrrrrcrrr,7:rrrrrrrrrr,8:rcrrcrrrrr,9:rrrrrrrrrr,10:rrrrrrrrrr";
+const rough = {
+  ...paid,
+  beforeLayout: layout9472,
+  afterLayout: layout9472,
+  expectedMinute: 9472,
+  beforeMinute: 9472,
+  afterMinute: 9472,
+  row: 3,
+  column: 0,
+  nativeOutput: [
+    "Combing square 3,1 (9472 minutes down the beach)",
+    "You acquire an item: gray seashell",
+    "You acquire grain of sand (2)",
+  ].join("\n"),
+  sandGained: 2,
+};
+assert.deepEqual(verifyBeachCombTransition(rough), {
+  verified: true,
+  reason: "single-spend-rough-sand-inventory-with-stale-layout",
+  spend: "paid",
+  tileFlipped: false,
+});
+assert.equal(
+  verifyBeachCombTransition({
+    ...rough,
+    freeBefore: 5,
+    freeAfter: 6,
+    adventuresAfter: 100,
+    freeOnly: true,
+  }).spend,
+  "free",
+);
+// Local inventory remains authoritative if logging is disabled.
+assert.equal(verifyBeachCombTransition({ ...rough, nativeOutput: "" }).verified, true);
+for (const override of [
+  { sandGained: undefined },
+  { sandGained: 0 },
+  { sandGained: -1 },
+  { sandGained: 0.5 },
+  { freeOnly: true },
+  { adventuresAfter: 100 },
+  { adventuresAfter: 98 },
+  { freeBefore: 10 },
+  { afterMinute: 9471 },
+  { beforeMinute: 9471 },
+  { nativeOutput: rough.nativeOutput.replace("3,1", "3,2") },
+  { nativeOutput: rough.nativeOutput.replace("9472", "9471") },
+  { nativeOutput: rough.nativeOutput + "\n" + rough.nativeOutput },
+  { afterLayout: layout9472.replace("3:rr", "3:rc") },
+  ...["3:trrrrrrrrr", "3:Wrrrrrrrrr", "3:rrrrrrrrrr,3:rrrrrrrrrr", "3:rrrrrrrrrr,bad"].map(
+    (layout) => ({ beforeLayout: layout, afterLayout: layout }),
+  ),
+]) {
+  assert.equal(
+    verifyBeachCombTransition({ ...rough, ...override }).verified,
+    false,
+    JSON.stringify(override),
+  );
+}
+console.log("Rough sand receipt at 9472 with unchanged layout and exact inventory delta: PASS");

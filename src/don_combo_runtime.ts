@@ -11,6 +11,7 @@ import {
   sessionLogs,
   urlEncode,
   visitUrl,
+  waitq,
 } from "kolmafia";
 
 import { BEACH_RECOVERY_PREF, quarantinedBeachMinutes } from "./runtime/beach-action-guard";
@@ -650,17 +651,84 @@ function waterSheepPayload(candidate: Candidate): WaterSheepRequest {
   };
 }
 
-function askWaterSheep(candidate: Candidate): { scores: Record<string, number>; ms: number } {
+function checkPrescoreInterrupt(): void {
+  if (getProperty("don_combo_interrupt").toLowerCase() === "true")
+    throw new Error("interrupted during pre-scoring");
+}
+
+function checkTransportError(error: unknown): void {
+  // Do not print Java exception text. It can include the entire evidence URL.
+  const message = String(error);
+  if (/interrupt|abort|cancel/i.test(message)) throw new Error("scoring interrupted");
+  if (
+    !/header parser received no bytes|connection (?:reset|refused)|sockettimeout|timed out|broken pipe|unexpected end of file from server/i.test(
+      message,
+    )
+  )
+    throw new Error("adapter request failed");
+}
+
+// Only explicit route preparation may repeat a read-only score. Never retry
+// game actions, live prediction, matrix refresh, or the entire command.
+function requestWaterSheepScore(
+  url: string,
+  minute: number,
+  prescore: boolean,
+): WaterSheepResponse {
+  const delays = prescore ? [1, 2] : [];
+  for (let attempt = 0; ; attempt++) {
+    if (prescore) checkPrescoreInterrupt();
+    let raw = "";
+    let reason = "empty adapter reply";
+    try {
+      raw = String(visitUrl(url, true, true) || "").trim();
+    } catch (error) {
+      checkTransportError(error);
+      reason = "adapter connection lost";
+    }
+    if (prescore) checkPrescoreInterrupt();
+    if (raw) {
+      let parsed: WaterSheepResponse;
+      try {
+        parsed = JSON.parse(raw) as WaterSheepResponse;
+      } catch {
+        throw new Error("invalid adapter JSON");
+      }
+      if (!parsed || typeof parsed !== "object") throw new Error("invalid adapter response");
+      if (!("error" in parsed)) return parsed;
+      const code = parsed.error;
+      if (
+        typeof code !== "string" ||
+        !/^(?:watersheep_http_(?:408|429|502|503|504)|watersheep_failure: (?:TimeoutError|ConnectionResetError|RemoteDisconnected|BrokenPipeError|IncompleteRead|ConnectionRefusedError|URLError))$/.test(
+          code,
+        )
+      )
+        throw new Error("adapter or model rejected score");
+      reason = code;
+    }
+    if (attempt >= delays.length)
+      throw new Error(reason + " after " + (attempt + 1) + " attempt(s)");
+    const delay = delays[attempt];
+    print(
+      `WaterSheep: ${reason} at minute ${minute}. Retrying this score in ${delay}s (${attempt + 1}/${delays.length}).`,
+      "gray",
+    );
+    waitq(delay);
+  }
+}
+
+function askWaterSheep(
+  candidate: Candidate,
+  prescore = false,
+): { scores: Record<string, number>; ms: number } {
   const payload = waterSheepPayload(candidate);
   const started = Date.now();
+  // Encode once for byte-identical form POSTs to the validated private endpoint.
   const url = `${waterSheepEndpoint()}?request=${urlEncode(JSON.stringify(payload))}`;
-  // KoLmafia's visit_url(..., true, true) moves the already-encoded
-  // request= field into the POST form body. encoded=true prevents the
-  // percent-encoding from being applied twice. No GET or fallback retry.
-  const raw = String(visitUrl(url, true, true) || "");
-  const parsed = JSON.parse(raw) as WaterSheepResponse;
-  if (parsed.error) throw new Error(parsed.error);
+  const parsed = requestWaterSheepScore(url, candidate.minute, prescore);
   const probabilities = parsed.answers?.tile_class?.probabilities || {};
+  if (Object.values(probabilities).some((v) => !Number.isFinite(v) || v < 0))
+    throw new Error("invalid tile_class score mass");
   const scores: Record<string, number> = {};
   for (const [key, label] of Object.entries(MODEL_KEYS)) scores[label] = n(probabilities[key]);
   let total = Object.values(scores).reduce((sum, value) => sum + value, 0);
@@ -668,7 +736,8 @@ function askWaterSheep(candidate: Candidate): { scores: Record<string, number>; 
     for (const label of LABELS) scores[label] = n(probabilities[label]);
     total = Object.values(scores).reduce((sum, value) => sum + value, 0);
   }
-  if (total <= 0) throw new Error("WaterSheep returned no tile_class score mass");
+  if (!Number.isFinite(total) || total <= 0)
+    throw new Error("WaterSheep returned no tile_class score mass");
   for (const label of LABELS) scores[label] = scores[label] / total;
   return { scores, ms: Date.now() - started };
 }
@@ -1153,7 +1222,11 @@ function emitReceipt(result: Record<string, any>) {
   };
 }
 
-function buildRuntime(frontierSize = 16, onScored?: (completed: number, total: number) => void) {
+function buildRuntime(
+  frontierSize = 16,
+  onScored?: (completed: number, total: number) => void,
+  prescore = false,
+) {
   const points = loadRarePoints();
   const baseline = comboBaseline(points);
   const ledger = loadObservationLedger();
@@ -1207,7 +1280,7 @@ function buildRuntime(frontierSize = 16, onScored?: (completed: number, total: n
   for (const candidate of candidates) {
     if (error) break;
     try {
-      const { scores, ms } = askWaterSheep(candidate);
+      const { scores, ms } = askWaterSheep(candidate, prescore);
       candidate.watersheep = {
         score_mass: scores,
         ms,
@@ -1222,7 +1295,8 @@ function buildRuntime(frontierSize = 16, onScored?: (completed: number, total: n
       onScored?.(scoredCount, candidates.length);
     } catch (caught) {
       status = "offline";
-      error = caught instanceof Error ? caught.message : String(caught);
+      const detail = caught instanceof Error ? caught.message : String(caught);
+      error = `minute ${candidate.minute}, ${scoredCount}/${candidates.length} scored, ${detail}`;
     }
   }
   candidates.sort(
@@ -1365,7 +1439,7 @@ export function prepareWaterSheepRoute(
 ): void {
   if (!Number.isInteger(requestedCombs) || requestedCombs < 1 || requestedCombs > 100)
     throw new Error("WaterSheep comb count must be between 1 and 100.");
-  const result = buildRuntime(Math.max(16, requestedCombs), onScored);
+  const result = buildRuntime(Math.max(16, requestedCombs), onScored, true);
   if (
     result.watersheep.status !== "ready" ||
     result.candidates.length < requestedCombs ||
@@ -1374,7 +1448,7 @@ export function prepareWaterSheepRoute(
       .some((candidate: Candidate) => candidate.utility == null || candidate.watersheep == null)
   )
     throw new Error(
-      "WaterSheep unavailable or insufficient fully scored rare fronts; no combs started.",
+      `WaterSheep: ${result.watersheep.error || "insufficient fully scored rare fronts"}; no combs started.`,
     );
   writeRuntime(result);
 }

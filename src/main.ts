@@ -14,6 +14,7 @@ import {
   inMultiFight,
   lastChoice,
   isDarkMode,
+  itemAmount,
   Item,
   myAdventures,
   myId,
@@ -398,8 +399,12 @@ function _comb(tile: BeachTile): void {
     const beforeMinute = parseBeachMinuteProperty(getProperty("_beachMinutes"));
     const freeBefore = get("_freeBeachWalksUsed", 0);
     const adventuresBefore = myAdventures();
+    const sand = Item.get("grain of sand");
+    const sandBefore = itemAmount(sand);
     const output = cliExecuteOutput(`beach comb ${actualRow} ${actualColumn}`);
+    const sandGained = itemAmount(sand) - sandBefore;
     const receipt = verifyBeachCombTransition({
+      sandGained,
       beforeLayout,
       afterLayout: property.getString("_beachLayout"),
       beforeMinute,
@@ -416,6 +421,7 @@ function _comb(tile: BeachTile): void {
     });
     if (!receipt.verified) {
       // Read-only diagnostics; do not retry an indeterminate command.
+      print(`DON_COMBO_SAND_DELTA coords=${coords} sand_gained=${sandGained}`, "gray");
       print(
         `DON_COMBO_RECEIPT_FAILURE coords=${coords} reason=${receipt.reason} before_layout=${beforeLayout} after_layout=${property.getString("_beachLayout")}`,
         "gray",
@@ -433,6 +439,14 @@ function _comb(tile: BeachTile): void {
         throw new Error(`Free-only comb ${coords} lacked verified free spend; no retry.`);
       if (!freeOnly && !freeSpent && !paidSpent)
         throw new Error(`Paid-route comb ${coords} lacked verified spend; no retry.`);
+    }
+    if (receipt.reason === "single-spend-rough-sand-inventory-with-stale-layout") {
+      if (getProperty(BEACH_PENDING_PREF) !== coords)
+        throw new Error("Beach Comb pending record changed during rough-sand action. No retry.");
+      print(
+        `DON_COMBO_ROUGH_RECEIPT coords=${coords} spend=${receipt.spend} sand_gained=${sandGained}`,
+        "gray",
+      );
     }
     setProperty("don_combo_last_run_unverified_action", "");
     return output;
@@ -744,6 +758,7 @@ export function main(args?: string | number): void {
     print(
       "Read-only: doncombo info | doncombo help | doncombo lifetime | doncombo watersheep-preview",
     );
+    print("Rough sand receipt guard active (inventory delta).");
     print("Recovery: doncombo recover (resolve pending action without starting new combs).");
     print("Compatibility entrypoint: combo N (may conflict with upstream loathers/combo).");
     print("No beach walks or WaterSheep requests were made by this diagnostic.");

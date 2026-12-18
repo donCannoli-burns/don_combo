@@ -8775,9 +8775,44 @@ function _comb(tile) {
   // live Beach Comb choice; never interleave it with a native comb action.
   var preActionPrediction = captureTargetPrediction(minute, row, column);
   if (autoTraceWaterSheepRun && preActionPrediction !== null && preActionPrediction !== void 0 && preActionPrediction.error) throw new Error("Frozen WaterSheep target score unavailable; no beach action sent.");
-  if (!kolmafia.cliExecute("beach wander ".concat(minute, ";"))) throw new Error("Could not visit beach minute ".concat(minute, "; route stopped."));
+  // Choice 1388 has two screens. The menu offers option 1, while the
+  // grid only offers option 4 with coordinates. Never auto-select a tile.
+  var assertBeachContext = () => {
+    if (kolmafia.currentRound() !== 0 || kolmafia.fightFollowsChoice() || kolmafia.choiceFollowsFight() || kolmafia.inMultiFight() || kolmafia.handlingChoice() && kolmafia.lastChoice() !== 1388) throw new Error("Finish the fight or unrelated choice first. No beach action sent.");
+    if (kolmafia.myAdventures() < 1 || !Number.isInteger(minute) || minute < 1 || minute > 10000) throw new Error("Invalid beach minute or no adventures remaining.");
+  };
+  var visitBeach = () => {
+    if (!kolmafia.cliExecute("beach visit")) throw new Error("Beach Comb visit failed. No comb sent.");
+  };
+  assertBeachContext();
+  var walksAtEntry = get("_freeBeachWalksUsed", 0);
+  var adventuresAtEntry = kolmafia.myAdventures();
+  var assertNoSpend = () => {
+    if (get("_freeBeachWalksUsed", 0) !== walksAtEntry || kolmafia.myAdventures() !== adventuresAtEntry) throw new Error("Beach counters changed during navigation. No comb sent.");
+  };
+  logBeachChoiceState("before_visit");
+  if (!kolmafia.handlingChoice()) visitBeach();
+  assertBeachContext();
+  if (!kolmafia.handlingChoice()) throw new Error("Beach Comb choice did not open. No comb sent.");
+  var offered = kolmafia.availableChoiceOptions(false);
+  if (offered[4] !== undefined) {
+    // A prior KoLmafia abort may leave the requested grid open. Verify
+    // the live choice and the page below instead of sending another wander.
+    logBeachChoiceState("existing_grid");
+  } else {
+    if (offered[1] === undefined || get("_beachCombing", false)) throw new Error("Beach menu does not offer a wander. No comb sent.");
+    assertNoSpend();
+    logBeachChoiceState("before_wander");
+    // Select just the wander, with no subsequent choice automation.
+    var response = kolmafia.runChoice(1, false, "minutes=".concat(minute));
+    if (!response) throw new Error("Empty Beach Comb wander response. No retry.");
+  }
   logBeachChoiceState("after_wander");
+  assertBeachContext();
+  assertNoSpend();
   var layoutString = getString("_beachLayout");
+  var parts = layoutString.split(",");
+  if (!parts.every(part => /^(?:[1-9]|10):[rtCcWH?]{10}$/.test(part)) || new Set(parts.map(part => part.split(":")[0])).size !== parts.length) throw new Error("Invalid beach layout. No comb sent.");
   var preActionObservedAt = new Date().toISOString();
   kolmafia.print("DON_COMBO_OBSERVATION minute=".concat(minute, " layout=").concat(layoutString), "gray");
 
@@ -8795,6 +8830,8 @@ function _comb(tile) {
   // after an attempted comb whose native result is uncertain.
   var choiceRecoveryAttempted = false;
   var ensureBeachChoice = () => {
+    assertBeachContext();
+    assertNoSpend();
     logBeachChoiceState("guard_entry");
     var beachActive = get("_beachCombing", false);
     var beachMinute = parseBeachMinuteProperty(kolmafia.getProperty("_beachMinutes"));
@@ -8804,19 +8841,31 @@ function _comb(tile) {
       if (!beachActive || beachMinute !== minute || kolmafia.handlingChoice()) throw new Error("Beach choice state changed; no comb sent.");
       kolmafia.print("don_combo: Beach Comb choice inactive; reopening once before action.", "gray");
       choiceRecoveryAttempted = true;
-      if (!kolmafia.cliExecute("beach visit")) throw new Error("Beach Comb visit recovery failed; no comb sent.");
+      visitBeach();
+      assertBeachContext();
+      assertNoSpend();
       logBeachChoiceState("after_reopen");
     }
-    if (!beachChoiceReady(kolmafia.handlingChoice(), get("_beachCombing", false), parseBeachMinuteProperty(kolmafia.getProperty("_beachMinutes")), minute, kolmafia.lastChoice()) || getString("_beachLayout") !== layoutString) throw new Error("Beach choice/layout mismatch after visit; no comb sent.");
+    if (!beachChoiceReady(kolmafia.handlingChoice(), get("_beachCombing", false), parseBeachMinuteProperty(kolmafia.getProperty("_beachMinutes")), minute, kolmafia.lastChoice()) || getString("_beachLayout") !== layoutString || kolmafia.availableChoiceOptions(false)[4] === undefined) throw new Error("Beach choice/layout mismatch after visit; no comb sent.");
+  };
+  var checkSquare = (actualRow, actualColumn) => {
+    // With no fight transition pending, option zero reads the last response
+    // locally. Confirm the actual fallback button before arming the interlock.
+    var page = String(kolmafia.runChoice(0));
+    var walked = /You walk for ([\d,]+) minutes? and find a nice stretch of beach/.exec(page);
+    var button = "name=\"coords\" value=\"".concat(actualRow, ",").concat(minute * 10 - actualColumn, "\"");
+    if (!walked || Number(walked[1].replace(/,/g, "")) !== minute || !page.includes(button)) throw new Error("Beach page does not offer ".concat(minute, ",").concat(actualRow, ",").concat(actualColumn, ". No comb sent."));
   };
   var performVerifiedComb = (actualRow, actualColumn) => {
     var _activeSpendCheckpoin;
     ensureBeachChoice();
+    checkSquare(actualRow, actualColumn);
     if (kolmafia.getProperty(BEACH_PENDING_PREF) || currentBeachQuarantine().has(minute)) throw new Error("Beach Comb recovery interlock changed; no comb sent.");
     var coords = "".concat(minute, ",").concat(actualRow, ",").concat(actualColumn);
     // Persist pending before sending an irreversible action. No automatic retry.
     kolmafia.setProperty("don_combo_last_run_unverified_action", coords);
     ensureBeachChoice(); // Preference listeners must not invalidate the choice.
+    checkSquare(actualRow, actualColumn);
     if (kolmafia.getProperty(BEACH_PENDING_PREF) !== coords || currentBeachQuarantine().has(minute)) throw new Error("Beach Comb pending record or recovery quarantine changed; no comb sent.");
     // The CLI logs an attempted square before the HTTP response; it is not
     // a receipt. KoLmafia's BeachManager changes the targeted layout tile
@@ -9154,6 +9203,7 @@ function main(args) {
     kolmafia.print("Commands: doncombo N | doncombo watersheep-N | doncombo watersheep-free | doncombo shadow11");
     kolmafia.print("Read-only: doncombo info | doncombo help | doncombo lifetime | doncombo watersheep-preview");
     kolmafia.print("Rough sand receipt guard active (inventory delta).");
+    kolmafia.print("Beach choice 1388 guard active (explicit wander and grid resume).");
     kolmafia.print("Recovery: doncombo recover (resolve pending action without starting new combs).");
     kolmafia.print("Compatibility entrypoint: combo N (may conflict with upstream loathers/combo).");
     kolmafia.print("No beach walks or WaterSheep requests were made by this diagnostic.");
@@ -9354,7 +9404,10 @@ function main(args) {
     }
     kolmafia.print("don_combo: beach combing finished; closing choice and finalizing results.", "gray");
     // Always leave the Beach choice cleanly, including cooperative interrupts.
-    if (kolmafia.handlingChoice()) kolmafia.runChoice(5);
+    if (kolmafia.handlingChoice()) {
+      if (kolmafia.lastChoice() !== 1388 || kolmafia.availableChoiceOptions(false)[5] === undefined) throw new Error("Unexpected choice at beach exit. No option submitted.");
+      kolmafia.runChoice(5);
+    }
     if (get("spadingScript").toLowerCase().includes("excavator")) kolmafia.cliExecute("spade autoconfirm");
     // A late relay interrupt must also suppress external sharing.
     if (consumeInterruptRequest()) interrupted = true;

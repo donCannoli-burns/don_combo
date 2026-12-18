@@ -176,7 +176,7 @@ assert.ok(trace.includes("if (!autoTraceWaterSheepRun && handlingChoice())"));
 assert.ok(comb.indexOf("captureTargetPrediction(minute, row, column)") >= 0);
 assert.ok(
   comb.indexOf("captureTargetPrediction(minute, row, column)") <
-    comb.indexOf("cliExecute(`beach wander ${minute};`)"),
+    comb.indexOf("runChoice(1, false, `minutes=${minute}`)"),
 );
 assert.equal((comb.match(/cliExecuteOutput\(`beach comb/g) || []).length, 1);
 assert.ok(comb.includes('cliExecute("beach visit")'));

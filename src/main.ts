@@ -1,6 +1,7 @@
 import {
   abort,
   appendBufferToFile,
+  availableChoiceOptions,
   cliExecute,
   cliExecuteOutput,
   choiceFollowsFight,
@@ -327,10 +328,58 @@ function _comb(tile: BeachTile): void {
   const preActionPrediction = captureTargetPrediction(minute, row, column);
   if (autoTraceWaterSheepRun && preActionPrediction?.error)
     throw new Error("Frozen WaterSheep target score unavailable; no beach action sent.");
-  if (!cliExecute(`beach wander ${minute};`))
-    throw new Error(`Could not visit beach minute ${minute}; route stopped.`);
+  // Choice 1388 has two screens. The menu offers option 1, while the
+  // grid only offers option 4 with coordinates. Never auto-select a tile.
+  const assertBeachContext = (): void => {
+    if (
+      currentRound() !== 0 ||
+      fightFollowsChoice() ||
+      choiceFollowsFight() ||
+      inMultiFight() ||
+      (handlingChoice() && lastChoice() !== 1388)
+    )
+      throw new Error("Finish the fight or unrelated choice first. No beach action sent.");
+    if (myAdventures() < 1 || !Number.isInteger(minute) || minute < 1 || minute > 10000)
+      throw new Error("Invalid beach minute or no adventures remaining.");
+  };
+  const visitBeach = (): void => {
+    if (!cliExecute("beach visit")) throw new Error("Beach Comb visit failed. No comb sent.");
+  };
+  assertBeachContext();
+  const walksAtEntry = get("_freeBeachWalksUsed", 0);
+  const adventuresAtEntry = myAdventures();
+  const assertNoSpend = (): void => {
+    if (get("_freeBeachWalksUsed", 0) !== walksAtEntry || myAdventures() !== adventuresAtEntry)
+      throw new Error("Beach counters changed during navigation. No comb sent.");
+  };
+  logBeachChoiceState("before_visit");
+  if (!handlingChoice()) visitBeach();
+  assertBeachContext();
+  if (!handlingChoice()) throw new Error("Beach Comb choice did not open. No comb sent.");
+  const offered = availableChoiceOptions(false);
+  if (offered[4] !== undefined) {
+    // A prior KoLmafia abort may leave the requested grid open. Verify
+    // the live choice and the page below instead of sending another wander.
+    logBeachChoiceState("existing_grid");
+  } else {
+    if (offered[1] === undefined || get("_beachCombing", false))
+      throw new Error("Beach menu does not offer a wander. No comb sent.");
+    assertNoSpend();
+    logBeachChoiceState("before_wander");
+    // Select just the wander, with no subsequent choice automation.
+    const response = runChoice(1, false, `minutes=${minute}`);
+    if (!response) throw new Error("Empty Beach Comb wander response. No retry.");
+  }
   logBeachChoiceState("after_wander");
+  assertBeachContext();
+  assertNoSpend();
   const layoutString = property.getString("_beachLayout");
+  const parts = layoutString.split(",");
+  if (
+    !parts.every((part) => /^(?:[1-9]|10):[rtCcWH?]{10}$/.test(part)) ||
+    new Set(parts.map((part) => part.split(":")[0])).size !== parts.length
+  )
+    throw new Error("Invalid beach layout. No comb sent.");
   const preActionObservedAt = new Date().toISOString();
   print(`DON_COMBO_OBSERVATION minute=${minute} layout=${layoutString}`, "gray");
 
@@ -352,6 +401,8 @@ function _comb(tile: BeachTile): void {
   // after an attempted comb whose native result is uncertain.
   let choiceRecoveryAttempted = false;
   const ensureBeachChoice = (): void => {
+    assertBeachContext();
+    assertNoSpend();
     logBeachChoiceState("guard_entry");
     const beachActive = get("_beachCombing", false);
     const beachMinute = parseBeachMinuteProperty(getProperty("_beachMinutes"));
@@ -363,8 +414,9 @@ function _comb(tile: BeachTile): void {
         throw new Error("Beach choice state changed; no comb sent.");
       print("don_combo: Beach Comb choice inactive; reopening once before action.", "gray");
       choiceRecoveryAttempted = true;
-      if (!cliExecute("beach visit"))
-        throw new Error("Beach Comb visit recovery failed; no comb sent.");
+      visitBeach();
+      assertBeachContext();
+      assertNoSpend();
       logBeachChoiceState("after_reopen");
     }
     if (
@@ -375,19 +427,33 @@ function _comb(tile: BeachTile): void {
         minute,
         lastChoice(),
       ) ||
-      property.getString("_beachLayout") !== layoutString
+      property.getString("_beachLayout") !== layoutString ||
+      availableChoiceOptions(false)[4] === undefined
     )
       throw new Error("Beach choice/layout mismatch after visit; no comb sent.");
   };
 
+  const checkSquare = (actualRow: number, actualColumn: number): void => {
+    // With no fight transition pending, option zero reads the last response
+    // locally. Confirm the actual fallback button before arming the interlock.
+    const page = String(runChoice(0));
+    const walked = /You walk for ([\d,]+) minutes? and find a nice stretch of beach/.exec(page);
+    const button = `name="coords" value="${actualRow},${minute * 10 - actualColumn}"`;
+    if (!walked || Number(walked[1].replace(/,/g, "")) !== minute || !page.includes(button))
+      throw new Error(
+        `Beach page does not offer ${minute},${actualRow},${actualColumn}. No comb sent.`,
+      );
+  };
   const performVerifiedComb = (actualRow: number, actualColumn: number): string => {
     ensureBeachChoice();
+    checkSquare(actualRow, actualColumn);
     if (getProperty(BEACH_PENDING_PREF) || currentBeachQuarantine().has(minute))
       throw new Error("Beach Comb recovery interlock changed; no comb sent.");
     const coords = `${minute},${actualRow},${actualColumn}`;
     // Persist pending before sending an irreversible action. No automatic retry.
     setProperty("don_combo_last_run_unverified_action", coords);
     ensureBeachChoice(); // Preference listeners must not invalidate the choice.
+    checkSquare(actualRow, actualColumn);
     if (getProperty(BEACH_PENDING_PREF) !== coords || currentBeachQuarantine().has(minute))
       throw new Error("Beach Comb pending record or recovery quarantine changed; no comb sent.");
     // The CLI logs an attempted square before the HTTP response; it is not
@@ -759,6 +825,7 @@ export function main(args?: string | number): void {
       "Read-only: doncombo info | doncombo help | doncombo lifetime | doncombo watersheep-preview",
     );
     print("Rough sand receipt guard active (inventory delta).");
+    print("Beach choice 1388 guard active (explicit wander and grid resume).");
     print("Recovery: doncombo recover (resolve pending action without starting new combs).");
     print("Compatibility entrypoint: combo N (may conflict with upstream loathers/combo).");
     print("No beach walks or WaterSheep requests were made by this diagnostic.");
@@ -1040,7 +1107,11 @@ export function main(args?: string | number): void {
 
     print("don_combo: beach combing finished; closing choice and finalizing results.", "gray");
     // Always leave the Beach choice cleanly, including cooperative interrupts.
-    if (handlingChoice()) runChoice(5);
+    if (handlingChoice()) {
+      if (lastChoice() !== 1388 || availableChoiceOptions(false)[5] === undefined)
+        throw new Error("Unexpected choice at beach exit. No option submitted.");
+      runChoice(5);
+    }
     if (get("spadingScript").toLowerCase().includes("excavator")) cliExecute("spade autoconfirm");
     // A late relay interrupt must also suppress external sharing.
     if (consumeInterruptRequest()) interrupted = true;

@@ -5042,6 +5042,24 @@ function verifyBeachCombTransition(e) {
       tileFlipped: false
     };
   }
+  // Some rough-sand responses award grains but leave the entire layout stale.
+  // Require actual new inventory inside this one command. If the capture
+  // contains request lines, require a single matching one (1-based column).
+  if (before === "r" && e.beforeLayout === e.afterLayout) {
+    var rows = e.beforeLayout.split(",");
+    var distinct = new Set(rows.map(part => part.split(":")[0]));
+    var requests = nativeOutput.match(/Combing square[^\r\n<]*/gi) || [];
+    var expected = "Combing square ".concat(e.row, ",").concat(e.column + 1, " (").concat(e.expectedMinute, " minutes down the beach)");
+    var gained = e.sandGained ?? 0;
+    if (Number.isSafeInteger(gained) && gained > 0 && distinct.size === rows.length && rows.every(part => /^(?:[1-9]|10):[A-Za-z?]{10}$/.test(part)) && (requests.length === 0 || requests.length === 1 && requests[0].trim() === expected)) {
+      return {
+        verified: true,
+        reason: "single-spend-rough-sand-inventory-with-stale-layout",
+        spend: freeSpent ? "free" : "paid",
+        tileFlipped: false
+      };
+    }
+  }
   if (before === null || after !== "c") return failed("no-target-tile-confirmation");
   return {
     verified: true,
@@ -7185,18 +7203,60 @@ function waterSheepPayload(candidate) {
     }
   };
 }
+function checkPrescoreInterrupt() {
+  if (kolmafia.getProperty("don_combo_interrupt").toLowerCase() === "true") throw new Error("interrupted during pre-scoring");
+}
+function checkTransportError(error) {
+  // Do not print Java exception text. It can include the entire evidence URL.
+  var message = String(error);
+  if (/interrupt|abort|cancel/i.test(message)) throw new Error("scoring interrupted");
+  if (!/header parser received no bytes|connection (?:reset|refused)|sockettimeout|timed out|broken pipe|unexpected end of file from server/i.test(message)) throw new Error("adapter request failed");
+}
+
+// Only explicit route preparation may repeat a read-only score. Never retry
+// game actions, live prediction, matrix refresh, or the entire command.
+function requestWaterSheepScore(url, minute, prescore) {
+  var delays = prescore ? [1, 2] : [];
+  for (var attempt = 0;; attempt++) {
+    if (prescore) checkPrescoreInterrupt();
+    var raw = "";
+    var reason = "empty adapter reply";
+    try {
+      raw = String(kolmafia.visitUrl(url, true, true) || "").trim();
+    } catch (error) {
+      checkTransportError(error);
+      reason = "adapter connection lost";
+    }
+    if (prescore) checkPrescoreInterrupt();
+    if (raw) {
+      var parsed = void 0;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (_unused) {
+        throw new Error("invalid adapter JSON");
+      }
+      if (!parsed || typeof parsed !== "object") throw new Error("invalid adapter response");
+      if (!("error" in parsed)) return parsed;
+      var code = parsed.error;
+      if (typeof code !== "string" || !/^(?:watersheep_http_(?:408|429|502|503|504)|watersheep_failure: (?:TimeoutError|ConnectionResetError|RemoteDisconnected|BrokenPipeError|IncompleteRead|ConnectionRefusedError|URLError))$/.test(code)) throw new Error("adapter or model rejected score");
+      reason = code;
+    }
+    if (attempt >= delays.length) throw new Error(reason + " after " + (attempt + 1) + " attempt(s)");
+    var delay = delays[attempt];
+    kolmafia.print("WaterSheep: ".concat(reason, " at minute ").concat(minute, ". Retrying this score in ").concat(delay, "s (").concat(attempt + 1, "/").concat(delays.length, ")."), "gray");
+    kolmafia.waitq(delay);
+  }
+}
 function askWaterSheep(candidate) {
   var _parsed$answers;
+  var prescore = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : false;
   var payload = waterSheepPayload(candidate);
   var started = Date.now();
+  // Encode once for byte-identical form POSTs to the validated private endpoint.
   var url = "".concat(waterSheepEndpoint(), "?request=").concat(kolmafia.urlEncode(JSON.stringify(payload)));
-  // KoLmafia's visit_url(..., true, true) moves the already-encoded
-  // request= field into the POST form body. encoded=true prevents the
-  // percent-encoding from being applied twice. No GET or fallback retry.
-  var raw = String(kolmafia.visitUrl(url, true, true) || "");
-  var parsed = JSON.parse(raw);
-  if (parsed.error) throw new Error(parsed.error);
+  var parsed = requestWaterSheepScore(url, candidate.minute, prescore);
   var probabilities = ((_parsed$answers = parsed.answers) === null || _parsed$answers === void 0 || (_parsed$answers = _parsed$answers.tile_class) === null || _parsed$answers === void 0 ? void 0 : _parsed$answers.probabilities) || {};
+  if (Object.values(probabilities).some(v => !Number.isFinite(v) || v < 0)) throw new Error("invalid tile_class score mass");
   var scores = {};
   for (var _i3 = 0, _Object$entries = Object.entries(MODEL_KEYS); _i3 < _Object$entries.length; _i3++) {
     var _Object$entries$_i = _slicedToArray(_Object$entries[_i3], 2),
@@ -7220,7 +7280,7 @@ function askWaterSheep(candidate) {
     }
     total = Object.values(scores).reduce((sum, value) => sum + value, 0);
   }
-  if (total <= 0) throw new Error("WaterSheep returned no tile_class score mass");
+  if (!Number.isFinite(total) || total <= 0) throw new Error("WaterSheep returned no tile_class score mass");
   var _iterator9 = _createForOfIteratorHelper(LABELS),
     _step9;
   try {
@@ -7256,8 +7316,14 @@ function traceTargetPrediction(minute, row, column) {
   var evidence = evidenceFor(minute, current, ledger, tile, recoveryLedger, historicalIndex, scratches, poolIndex, historicalCurve, timescales);
   var candidate = {
     minute,
+    source: "current",
+    is_combo_baseline: false,
     evidence,
-    representative: evidence.representative};
+    representative: evidence.representative,
+    utility: null,
+    utility_components: null,
+    watersheep: null
+  };
   var _askWaterSheep = askWaterSheep(candidate),
     scores = _askWaterSheep.scores,
     ms = _askWaterSheep.ms;
@@ -7428,7 +7494,7 @@ function loadJsonLines(path, limit) {
   var raw = "";
   try {
     raw = String(kolmafia.fileToBuffer(path) || "");
-  } catch (_unused) {
+  } catch (_unused2) {
     raw = "";
   }
   var rows = [];
@@ -7442,7 +7508,7 @@ function loadJsonLines(path, limit) {
       try {
         var parsed = JSON.parse(trimmed);
         if (parsed && typeof parsed === "object") rows.push(parsed);
-      } catch (_unused2) {
+      } catch (_unused3) {
         // Historical diagnostics must never block live shadow scoring.
       }
     }
@@ -7623,7 +7689,7 @@ function emitReceipt(result) {
   var previous = "";
   try {
     previous = String(kolmafia.fileToBuffer(lastFile) || "");
-  } catch (_unused3) {
+  } catch (_unused4) {
     previous = "";
   }
   var appended = !previous.includes(stateSha);
@@ -7655,6 +7721,7 @@ function emitReceipt(result) {
 function buildRuntime() {
   var frontierSize = arguments.length > 0 && arguments[0] !== undefined ? arguments[0] : 16;
   var onScored = arguments.length > 1 ? arguments[1] : undefined;
+  var prescore = arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : false;
   var points = loadRarePoints();
   var baseline = comboBaseline(points);
   var ledger = loadObservationLedger();
@@ -7681,7 +7748,7 @@ function buildRuntime() {
       var candidate = _step11.value;
       if (error) break;
       try {
-        var _askWaterSheep2 = askWaterSheep(candidate),
+        var _askWaterSheep2 = askWaterSheep(candidate, prescore),
           scores = _askWaterSheep2.scores,
           ms = _askWaterSheep2.ms;
         candidate.watersheep = {
@@ -7698,7 +7765,8 @@ function buildRuntime() {
         onScored === null || onScored === void 0 || onScored(scoredCount, candidates.length);
       } catch (caught) {
         status = "offline";
-        error = caught instanceof Error ? caught.message : String(caught);
+        var detail = caught instanceof Error ? caught.message : String(caught);
+        error = "minute ".concat(candidate.minute, ", ").concat(scoredCount, "/").concat(candidates.length, " scored, ").concat(detail);
       }
     }
   } catch (err) {
@@ -7812,8 +7880,8 @@ function buildRuntime() {
 // Never quietly fall back to Combo's shuffled route if WaterSheep is offline.
 function prepareWaterSheepRoute(requestedCombs, onScored) {
   if (!Number.isInteger(requestedCombs) || requestedCombs < 1 || requestedCombs > 100) throw new Error("WaterSheep comb count must be between 1 and 100.");
-  var result = buildRuntime(Math.max(16, requestedCombs), onScored);
-  if (result.watersheep.status !== "ready" || result.candidates.length < requestedCombs || result.candidates.slice(0, requestedCombs).some(candidate => candidate.utility == null || candidate.watersheep == null)) throw new Error("WaterSheep unavailable or insufficient fully scored rare fronts; no combs started.");
+  var result = buildRuntime(Math.max(16, requestedCombs), onScored, true);
+  if (result.watersheep.status !== "ready" || result.candidates.length < requestedCombs || result.candidates.slice(0, requestedCombs).some(candidate => candidate.utility == null || candidate.watersheep == null)) throw new Error("WaterSheep: ".concat(result.watersheep.error || "insufficient fully scored rare fronts", "; no combs started."));
   writeRuntime(result);
 }
 function writeRuntime(result) {
@@ -8759,8 +8827,12 @@ function _comb(tile) {
     var beforeMinute = parseBeachMinuteProperty(kolmafia.getProperty("_beachMinutes"));
     var freeBefore = get("_freeBeachWalksUsed", 0);
     var adventuresBefore = kolmafia.myAdventures();
+    var sand = kolmafia.Item.get("grain of sand");
+    var sandBefore = kolmafia.itemAmount(sand);
     var output = kolmafia.cliExecuteOutput("beach comb ".concat(actualRow, " ").concat(actualColumn));
+    var sandGained = kolmafia.itemAmount(sand) - sandBefore;
     var receipt = verifyBeachCombTransition({
+      sandGained,
       beforeLayout,
       afterLayout: getString("_beachLayout"),
       beforeMinute,
@@ -8777,6 +8849,7 @@ function _comb(tile) {
     });
     if (!receipt.verified) {
       // Read-only diagnostics; do not retry an indeterminate command.
+      kolmafia.print("DON_COMBO_SAND_DELTA coords=".concat(coords, " sand_gained=").concat(sandGained), "gray");
       kolmafia.print("DON_COMBO_RECEIPT_FAILURE coords=".concat(coords, " reason=").concat(receipt.reason, " before_layout=").concat(beforeLayout, " after_layout=").concat(getString("_beachLayout")), "gray");
       throw new Error("Beach comb ".concat(coords, " not verified (").concat(receipt.reason, "); no retry."));
     }
@@ -8792,6 +8865,10 @@ function _comb(tile) {
       var paidSpent = kolmafia.myAdventures() < _adventuresBefore;
       if (freeOnly && (!freeSpent || paidSpent)) throw new Error("Free-only comb ".concat(coords, " lacked verified free spend; no retry."));
       if (!freeOnly && !freeSpent && !paidSpent) throw new Error("Paid-route comb ".concat(coords, " lacked verified spend; no retry."));
+    }
+    if (receipt.reason === "single-spend-rough-sand-inventory-with-stale-layout") {
+      if (kolmafia.getProperty(BEACH_PENDING_PREF) !== coords) throw new Error("Beach Comb pending record changed during rough-sand action. No retry.");
+      kolmafia.print("DON_COMBO_ROUGH_RECEIPT coords=".concat(coords, " spend=").concat(receipt.spend, " sand_gained=").concat(sandGained), "gray");
     }
     kolmafia.setProperty("don_combo_last_run_unverified_action", "");
     return output;
@@ -9076,6 +9153,7 @@ function main(args) {
     kolmafia.print("DonCombo extended CLI active (collision-resistant entrypoint: doncombo).", HIGHLIGHT);
     kolmafia.print("Commands: doncombo N | doncombo watersheep-N | doncombo watersheep-free | doncombo shadow11");
     kolmafia.print("Read-only: doncombo info | doncombo help | doncombo lifetime | doncombo watersheep-preview");
+    kolmafia.print("Rough sand receipt guard active (inventory delta).");
     kolmafia.print("Recovery: doncombo recover (resolve pending action without starting new combs).");
     kolmafia.print("Compatibility entrypoint: combo N (may conflict with upstream loathers/combo).");
     kolmafia.print("No beach walks or WaterSheep requests were made by this diagnostic.");
